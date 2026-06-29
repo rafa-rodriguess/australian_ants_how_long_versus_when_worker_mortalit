@@ -389,6 +389,57 @@ def fig2_icc_by_subfamily(sp: pd.DataFrame, sf_summary: pd.DataFrame) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Sensitivity: restrict to Moderate/Strong CrI species (CrI_lo > 0.01)
+# ---------------------------------------------------------------------------
+def sensitivity_strong_moderate(sp: pd.DataFrame) -> dict:
+    """
+    Re-runs body-size null (H1b) restricted to the 9 species whose credible
+    intervals clearly exclude zero (CrI_lo > 0.01: Moderate + Strong evidence).
+
+    Tests whether the size-null is robust to excluding the 9 'Weak' species
+    that have the widest posterior distributions.
+
+    Outputs
+    -------
+    E1_h1b_sensitivity_strong.csv — n_species, Spearman ρ/p, WLS β/p
+    """
+    sp_sub = sp[sp["icc_lo"] > 0.01].copy()
+    n = len(sp_sub)
+    _header(f"H1b Sensitivity — restrict to CrI_lo > 0.01  (N = {n})")
+
+    # Spearman correlation
+    r, p = stats.spearmanr(sp_sub["logw_mass"], sp_sub["icc_mean"])
+    _result(f"Spearman ρ(logw_mass, ICC) = {r:.3f}, p = {p:.4f}  (N={n})")
+
+    # WLS simple (no subfamily — too few groups at N=9 for a reliable control)
+    sp_sub["logw_c"]  = sp_sub["logw_mass"] - sp_sub["logw_mass"].mean()
+    sp_sub["weights"] = 1 / (sp_sub["icc_ci_width"] ** 2 + 1e-6)
+    try:
+        m    = smf.wls("icc_mean ~ logw_c", data=sp_sub,
+                       weights=sp_sub["weights"]).fit()
+        beta = m.params["logw_c"]
+        pval = m.pvalues["logw_c"]
+        _result(f"WLS β(logw_c) = {beta:.4f},  p = {pval:.4f},  "
+                f"R²_adj = {m.rsquared_adj:.3f}")
+        _result(f"H1b sensitivity: "
+                + ("NULL maintained" if pval > 0.05 or beta > 0 else "⚠️ CHANGED"))
+    except Exception as e:
+        _warn(f"WLS failed: {e}")
+        beta, pval = float("nan"), float("nan")
+
+    result = {
+        "n_species":    n,
+        "spearman_rho": r,
+        "spearman_p":   p,
+        "wls_beta":     beta,
+        "wls_p":        pval,
+    }
+    pd.DataFrame([result]).to_csv(OUT_TAB / "E1_h1b_sensitivity_strong.csv", index=False)
+    _info("Saved: E1_h1b_sensitivity_strong.csv")
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main() -> None:
@@ -405,6 +456,9 @@ def main() -> None:
     # H1b
     h1b_results = test_h1b(sp)
 
+    # H1b sensitivity: restrict to Moderate/Strong CrI species
+    sens_results = sensitivity_strong_moderate(sp)
+
     # H1d
     sf_summary = test_h1d(sp)
 
@@ -420,6 +474,9 @@ def main() -> None:
             f"p = {h1b_results['spearman_p']:.4f}")
     _result(f"H1b: WLS β = {h1b_results['wls_simple_beta']:.4f}, "
             f"p = {h1b_results['wls_simple_p']:.4f}")
+    _result(f"H1b sensitivity (CrI_lo>0.01, N={sens_results['n_species']}): "
+            f"ρ = {sens_results['spearman_rho']:.3f}, p = {sens_results['spearman_p']:.4f}  |  "
+            f"WLS β = {sens_results['wls_beta']:.4f}, p = {sens_results['wls_p']:.4f}")
     rho_sf = sf_summary["spearman_rho"].iloc[0]
     p_sf   = sf_summary["spearman_p"].iloc[0]
     _result(f"H1d: Spearman ρ(subfamily size, ICC) = {rho_sf:.3f}, p = {p_sf:.4f}")
