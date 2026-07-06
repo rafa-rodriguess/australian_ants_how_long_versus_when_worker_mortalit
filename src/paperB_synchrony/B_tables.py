@@ -156,10 +156,44 @@ def tab3_h1b_regression(h1b: pd.DataFrame, icc: pd.DataFrame) -> None:
         coef_tab["P_value"] = coef_tab["P_value"].apply(
             lambda p: "<0.001" if p < 0.001 else f"{p:.3f}"
         )
-        coef_tab["Model"] = "WLS: ICC ~ body_size + subfamily"
+        coef_tab["Model"] = "Model 1 — WLS: ICC ~ body_size + subfamily (full)"
         coef_tab["R2_adj"] = round(m.rsquared_adj, 3)
         coef_tab["N"]      = len(icc)
-        coef_tab.to_csv(OUT_TAB_OUT / "Tab3_h1b_wls_coefficients.csv", index=False)
+
+        # Model 2 (simple WLS without subfamily)
+        try:
+            m2 = smf.wls("icc_mean ~ logw_c", data=icc, weights=icc["weights"]).fit()
+            coef_m2 = m2.summary2().tables[1].reset_index()
+            coef_m2.columns = ["Term", "Coef", "Std_Err", "t", "P_value", "CI_lo", "CI_hi"]
+            for col in ["Coef", "Std_Err", "t", "CI_lo", "CI_hi"]:
+                coef_m2[col] = coef_m2[col].round(4)
+            coef_m2["P_value"] = coef_m2["P_value"].apply(
+                lambda p: "<0.001" if p < 0.001 else f"{p:.3f}"
+            )
+            coef_m2["Model"]  = "Model 2 — WLS: ICC ~ body_size (no subfamily control)"
+            coef_m2["R2_adj"] = round(m2.rsquared_adj, 3)
+            coef_m2["N"]      = len(icc)
+        except Exception as e2:
+            coef_m2 = pd.DataFrame([{
+                "Term": "logw_c", "Coef": "—", "Std_Err": "—", "t": "—",
+                "P_value": "—", "CI_lo": "—", "CI_hi": "—",
+                "Model": "Model 2 — WLS: ICC ~ body_size (no subfamily control)",
+                "R2_adj": "—", "N": len(icc),
+            }])
+            _info(f"  Model 2 note: SE/t/CI not reported — {e2}")
+
+        full_tab = pd.concat([coef_tab, coef_m2], ignore_index=True)
+        # Add explanatory note row for dashes
+        note_row = pd.DataFrame([{
+            "Term": "NOTE",
+            "Coef": "Dashes (—) in Model 2 indicate parameters not reported for the "
+                    "simple specification (no subfamily fixed effect). "
+                    "See Model 1 for full uncertainty estimates.",
+            "Std_Err": "", "t": "", "P_value": "", "CI_lo": "", "CI_hi": "",
+            "Model": "", "R2_adj": "", "N": "",
+        }])
+        full_tab = pd.concat([full_tab, note_row], ignore_index=True)
+        full_tab.to_csv(OUT_TAB_OUT / "Tab3_h1b_wls_coefficients.csv", index=False)
         _info("Saved: Tab3_h1b_wls_coefficients.csv")
     except Exception as e:
         _info(f"WLS failed: {e}")
@@ -175,34 +209,69 @@ def tab3_h1b_regression(h1b: pd.DataFrame, icc: pd.DataFrame) -> None:
 def tab4_h1c_per_species(peak: pd.DataFrame) -> None:
     _header("Tab 4 — H1c cross-correlation per species")
 
-    tab = peak[["SPEC", "SF", "temp_niche", "logw_mass",
-                "icc_mean", "r_lag0", "r_peak", "lag_peak", "p_peak",
-                "n_obs"]].copy()
-    tab = tab.rename(columns={
-        "SPEC":       "Species",
-        "SF":         "Subfamily",
-        "temp_niche": "Circadian_group",
-        "logw_mass":  "log10_mass_mg",
-        "icc_mean":   "ICC_mean",
-        "r_lag0":     "r_lag0",
-        "r_peak":     "r_peak_lag1_7d",
-        "lag_peak":   "Peak_lag_days",
-        "p_peak":     "p_at_peak_lag",
-        "n_obs":      "N_obs_days",
-    })
+    cols_base = ["SPEC", "SF", "temp_niche", "logw_mass",
+                 "icc_mean", "r_lag0", "r_peak", "lag_peak",
+                 "p_peak", "n_obs"]
+
+    # Add corrected p-value and N_eff if available
+    if "p_peak_corrected" in peak.columns:
+        cols_base += ["p_peak_corrected", "n_eff_peak"]
+
+    tab = peak[cols_base].copy()
+
+    # Include mean r (sensitivity column — no peak-selection bias)
+    if "r_mean_lag1_7" in peak.columns:
+        tab["r_mean_lag1_7"] = peak["r_mean_lag1_7"]
+
+    rename_map = {
+        "SPEC":              "Species",
+        "SF":                "Subfamily",
+        "temp_niche":        "Circadian_group",
+        "logw_mass":         "log10_mass_mg",
+        "icc_mean":          "ICC_mean",
+        "r_lag0":            "r_lag0",
+        "r_peak":            "r_peak_lag1_7d",
+        "lag_peak":          "Peak_lag_days",
+        "p_peak":            "p_uncorrected",
+        "p_peak_corrected":  "p_PP_corrected",
+        "n_eff_peak":        "N_eff_PP",
+        "n_obs":             "N_obs_days",
+        "r_mean_lag1_7":     "r_mean_lag1_7d",
+    }
+    tab = tab.rename(columns={k: v for k, v in rename_map.items() if k in tab.columns})
+
     for col in ["log10_mass_mg", "ICC_mean", "r_lag0", "r_peak_lag1_7d"]:
-        tab[col] = tab[col].round(3)
-    tab["p_at_peak_lag"] = tab["p_at_peak_lag"].apply(
-        lambda p: "<0.001" if p < 0.001 else f"{p:.3f}"
-    )
+        if col in tab.columns:
+            tab[col] = tab[col].round(3)
+    if "r_mean_lag1_7d" in tab.columns:
+        tab["r_mean_lag1_7d"] = tab["r_mean_lag1_7d"].round(3)
+
+    for pcol in ["p_uncorrected", "p_PP_corrected"]:
+        if pcol in tab.columns:
+            tab[pcol] = tab[pcol].apply(
+                lambda p: "<0.001" if float(p) < 0.001 else f"{float(p):.3f}"
+                if not isinstance(p, str) else p
+            )
 
     tab = tab.sort_values("r_peak_lag1_7d", ascending=False).reset_index(drop=True)
-    tab["Significant_p05"] = tab["p_at_peak_lag"].apply(
-        lambda p: "Yes" if p not in ("<0.001",) and float(p) < 0.05
-        or p == "<0.001" else "No"
-    )
+
+    n_sp = len(tab)
+    bonf_threshold = round(0.05 / n_sp, 4)
+    tab["Bonferroni_threshold"] = bonf_threshold
+
+    def bonf_sig(p):
+        try:
+            return "Yes" if float(p) < bonf_threshold else "No"
+        except (ValueError, TypeError):
+            return "No"
+
+    tab["p_uncorr_Bonferroni_sig"] = tab["p_uncorrected"].apply(bonf_sig)
+    if "p_PP_corrected" in tab.columns:
+        tab["p_PP_Bonferroni_sig"] = tab["p_PP_corrected"].apply(bonf_sig)
+
     tab.to_csv(OUT_TAB_OUT / "Tab4_h1c_xcorr_species.csv", index=False)
     _info(f"Saved: Tab4_h1c_xcorr_species.csv ({len(tab)} species)")
+    _info(f"  Bonferroni threshold (alpha=0.05 / {n_sp} species): p < {bonf_threshold}")
 
 
 # ---------------------------------------------------------------------------

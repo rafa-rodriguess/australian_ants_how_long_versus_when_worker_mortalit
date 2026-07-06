@@ -72,6 +72,61 @@ LAG_MIN, LAG_MAX = -3, 14   # days; positive = temperature leads mortality
 
 
 # ---------------------------------------------------------------------------
+# Pyper-Peterman effective sample size correction
+# ---------------------------------------------------------------------------
+def pyper_peterman_neff(x: np.ndarray, y: np.ndarray) -> float:
+    """
+    Effective sample size following Pyper & Peterman (1998, Can. J. Fish.
+    Aquat. Sci. 55:2127-2140), eq. 1:
+
+        1/N_eff = 1/N + (2/N) * Σ_{k=1}^{K} [(N-k)/N * r_xx(k) * r_yy(k)]
+
+    K = min(N//5, 40)  (Chelton 1983 convention).
+    Returns N_eff clamped to [4, N].
+    """
+    n = len(x)
+    if n < 10:
+        return float(n)
+
+    # Remove mean (autocorrelation is mean-corrected anyway, but be explicit)
+    xc = x - np.mean(x)
+    yc = y - np.mean(y)
+
+    K = min(n // 5, 40)
+    sum_term = 0.0
+    for k in range(1, K + 1):
+        if k >= n:
+            break
+        rxx = np.corrcoef(xc[:-k], xc[k:])[0, 1]
+        ryy = np.corrcoef(yc[:-k], yc[k:])[0, 1]
+        if np.isnan(rxx) or np.isnan(ryy):
+            continue
+        sum_term += ((n - k) / n) * rxx * ryy
+
+    neff_inv = 1.0 / n + (2.0 / n) * sum_term
+    if neff_inv <= 0:
+        return float(n)
+    neff = 1.0 / neff_inv
+    return float(max(4.0, min(neff, float(n))))
+
+
+def pearsonr_corrected(r: float, n_eff: float,
+                       alternative: str = "two-sided") -> float:
+    """
+    One- or two-sided p-value for Pearson r using Pyper-Peterman N_eff.
+    """
+    df = n_eff - 2.0
+    if df <= 0 or abs(r) >= 1.0:
+        return 1.0
+    t_stat = r * np.sqrt(df) / np.sqrt(1.0 - r ** 2)
+    if alternative == "greater":
+        return float(stats.t.sf(t_stat, df))
+    elif alternative == "less":
+        return float(stats.t.cdf(t_stat, df))
+    return float(2.0 * stats.t.sf(abs(t_stat), df))
+
+
+# ---------------------------------------------------------------------------
 # Load data
 # ---------------------------------------------------------------------------
 def load_data():
@@ -163,8 +218,16 @@ def compute_cross_correlations(sp_daily: pd.DataFrame) -> pd.DataFrame:
                 continue
 
             r, p = stats.pearsonr(paired["m"], paired["t"])
+
+            # Pyper-Peterman corrected p-value (accounts for autocorrelation)
+            n_eff = pyper_peterman_neff(paired["m"].values, paired["t"].values)
+            p_corr = pearsonr_corrected(r, n_eff, alternative="two-sided")
+
             records.append({
-                "SPEC": spec, "lag": lag, "r": r, "p_value": p,
+                "SPEC": spec, "lag": lag, "r": r,
+                "p_value": p,
+                "p_value_corrected": round(p_corr, 4),
+                "n_eff": round(n_eff, 1),
                 "n_obs": len(paired),
             })
 
@@ -184,6 +247,9 @@ def summarise_h1c(xcorr: pd.DataFrame, icc: pd.DataFrame) -> pd.DataFrame:
     H1c: cross-correlations at lag 1–7 d are significantly > 0
          (one-sample Wilcoxon on peak-lag r values).
     Also test: does ICC predict the strength of temperature coupling?
+
+    Sensitivity: also tests using mean r across lags 1–7 d (unbiased
+    alternative to peak selection) and saves E2_h1c_sensitivity_lag.csv.
     """
     _header("H1c — Mortality pulses coincide with heat events?")
 
@@ -192,8 +258,20 @@ def summarise_h1c(xcorr: pd.DataFrame, icc: pd.DataFrame) -> pd.DataFrame:
     peak = (
         pos_lags.loc[pos_lags.groupby("SPEC")["r"].idxmax()]
         .copy()
-        .rename(columns={"r": "r_peak", "lag": "lag_peak", "p_value": "p_peak"})
+        .rename(columns={
+            "r": "r_peak", "lag": "lag_peak", "p_value": "p_peak",
+            "p_value_corrected": "p_peak_corrected", "n_eff": "n_eff_peak",
+        })
     )
+
+    # Sensitivity: mean r across lags 1–7 (no peak-selection bias)
+    r_mean_window = (
+        pos_lags.groupby("SPEC")["r"]
+        .mean()
+        .reset_index()
+        .rename(columns={"r": "r_mean_lag1_7"})
+    )
+    peak = peak.merge(r_mean_window, on="SPEC", how="left")
 
     # Lag-0 correlation too (contemporaneous)
     r0 = xcorr[xcorr["lag"] == 0][["SPEC", "r", "p_value"]].rename(
@@ -215,12 +293,57 @@ def summarise_h1c(xcorr: pd.DataFrame, icc: pd.DataFrame) -> pd.DataFrame:
     _result(f"H1c {'SUPPORTED' if p_wilcox < 0.05 else 'NOT supported'}: "
             f"mortality {'does' if p_wilcox < 0.05 else 'does not'} lag temperature")
 
+    # Sensitivity test: mean r (lag 1–7) > 0?
+    w_sens, p_sens = stats.wilcoxon(peak["r_mean_lag1_7"].dropna(), alternative="greater")
+    _result(f"[SENSITIVITY] Mean r (lag 1–7d): mean = {peak['r_mean_lag1_7'].mean():.3f} "
+            f"± {peak['r_mean_lag1_7'].std():.3f}")
+    _result(f"[SENSITIVITY] Wilcoxon (mean_r > 0): W={w_sens:.1f}, p={p_sens:.4f}")
+    _result(f"[SENSITIVITY] H1c {'ROBUST' if p_sens < 0.05 else 'CHANGES'} "
+            f"to peak-selection bias when using mean r instead of peak r")
+
+    # Save sensitivity comparison table
+    n_spec = len(peak)
+    sens = pd.DataFrame([
+        {
+            "metric":       "peak_r (max r in lag 1-7d)",
+            "mean":         round(peak["r_peak"].mean(), 3),
+            "sd":           round(peak["r_peak"].std(),  3),
+            "n_positive":   int((peak["r_peak"] > 0).sum()),
+            "n_species":    n_spec,
+            "wilcoxon_W":   w_stat,
+            "wilcoxon_p":   round(p_wilcox, 4),
+            "h1c_supported": "Yes" if p_wilcox < 0.05 else "No",
+        },
+        {
+            "metric":       "mean_r (average r across lags 1-7d)",
+            "mean":         round(peak["r_mean_lag1_7"].mean(), 3),
+            "sd":           round(peak["r_mean_lag1_7"].std(),  3),
+            "n_positive":   int((peak["r_mean_lag1_7"] > 0).sum()),
+            "n_species":    n_spec,
+            "wilcoxon_W":   w_sens,
+            "wilcoxon_p":   round(p_sens, 4),
+            "h1c_supported": "Yes" if p_sens < 0.05 else "No",
+        },
+    ])
+    sens.to_csv(OUT_TAB / "E2_h1c_sensitivity_lag.csv", index=False)
+    _info("Saved: E2_h1c_sensitivity_lag.csv")
+
     # Species with individually significant positive lag correlation
     sig_pos = peak[(peak["r_peak"] > 0) & (peak["p_peak"] < 0.05)]
-    _result(f"Species with individually significant positive lag (p<0.05): "
+    _result(f"Species with individually significant positive lag (p<0.05, uncorrected): "
             f"{len(sig_pos)}/{len(peak)}")
     for _, r in sig_pos.iterrows():
         _info(f"  {r.SPEC:<38s} lag={r.lag_peak:.0f}d  r={r.r_peak:.3f}  p={r.p_peak:.4f}")
+
+    # Corrected p-values (Pyper-Peterman)
+    if "p_peak_corrected" in peak.columns:
+        sig_corr = peak[(peak["r_peak"] > 0) & (peak["p_peak_corrected"] < 0.05)]
+        _result(f"Species significant after PP autocorrelation correction (p_corr<0.05): "
+                f"{len(sig_corr)}/{len(peak)}")
+        mean_neff = peak["n_eff_peak"].mean() if "n_eff_peak" in peak.columns else None
+        if mean_neff:
+            _result(f"Mean N_eff across species at peak lag: {mean_neff:.1f} "
+                    f"(vs mean N_obs: {peak['n_obs'].mean():.1f})")
 
     # Does ICC predict r_peak?
     r_sp, p_sp = stats.spearmanr(peak["icc_mean"], peak["r_peak"])
